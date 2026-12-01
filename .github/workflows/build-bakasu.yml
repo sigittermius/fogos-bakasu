@@ -1,4 +1,4 @@
-name: Build fogos kernel with Bakasu built-in
+﻿name: Build fogos kernel with Bakasu built-in
 
 on:
   workflow_dispatch:
@@ -137,51 +137,99 @@ jobs:
           cp "$GITHUB_WORKSPACE/apply_ksu_hooks.py" .
           python3 apply_ksu_hooks.py development/kernel
 
-          # modules.py drives every vendor module build with its own KCFLAGS
-          # (WARN const), overriding our KCFLAGS env. Add the enum-cast flag
-          # there so all out-of-tree modules tolerate newer clang.
-          sed -i "s/^WARN = '-Wno-error=format -Wno-error=missing-prototypes'/WARN = '-Wno-error=format -Wno-error=missing-prototypes -Wno-error=implicit-enum-enum-cast'/" \
-            build/modules.py
-          grep -n '^WARN =' build/modules.py
+      - name: Demote every -Werror in the tree to -Wno-error
+        working-directory: kernel_ws
+        run: |
+          set -euo pipefail
+          # This vendor tree predates clang 18. Rather than chase warnings one
+          # build at a time (each run is ~40 min), demote ALL -Werror to
+          # -Wno-error across kernel Makefiles and the module build recipes.
+          # -Wno-error never contains the substring -Werror, so sed is safe.
+          COUNT=0
+          while IFS= read -r f; do
+            if grep -q -- '-Werror' "$f"; then
+              sed -i 's/-Werror/-Wno-error/g' "$f"
+              COUNT=$((COUNT+1))
+            fi
+          done < <(find development/kernel -name Makefile -o -name '*.mk' -o -name Kbuild)
+          echo "patched $COUNT files under development/kernel"
+
+          # modules.py builds every out-of-tree vendor module with its own
+          # WARN flags, which override KCFLAGS from the environment.
+          if [ -f build/modules.py ]; then
+            sed -i "s/^WARN = .*/WARN = '-Wno-error -Wno-error=format -Wno-error=missing-prototypes'/" \
+              build/modules.py
+            grep -n '^WARN =' build/modules.py
+          fi
+
+          echo "--- remaining -Werror in kernel tree ---"
+          grep -rl -- '-Werror' development/kernel 2>/dev/null | head -20 || echo "(none)"
 
       - name: Build FOGOS kernel
         working-directory: kernel_ws
         env:
           LLVM_DIR: ${{ steps.llvm.outputs.llvm_dir }}
-          # host tools (resolve_btfids/libbpf) fail on newer clang with
-          # -Werror,-Wincompatible-pointer-types-discards-qualifiers
           WERROR: "0"
-          KCFLAGS: "-Wno-error -Wno-error=implicit-enum-enum-cast"
-          HOSTCFLAGS: "-Wno-error=incompatible-pointer-types-discards-qualifiers"
+          KCFLAGS: "-Wno-error"
+          HOSTCFLAGS: "-Wno-error"
+          # -k keeps make going after a failed target so one run reports every
+          # remaining error instead of only the first one.
+          MAKEFLAGS: "-k"
         run: |
           set -o pipefail
-          ./build.sh FOGOS --jobs "$(nproc)" --llvm "$LLVM_DIR" 2>&1 | tee build.log
+          ./build.sh FOGOS --jobs "$(nproc)" --llvm "$LLVM_DIR" 2>&1 | tee build.log || true
           echo "--- artifacts ---"
-          ls -la prebuilt/BOARD/6.1/ 2>/dev/null | head -40
+          ls -la prebuilt/FOGOS/6.1/ 2>/dev/null | head -40 || true
+
+      - name: Collect every error from the build log
+        working-directory: kernel_ws
+        run: |
+          set -euo pipefail
+          test -f build.log || { echo "::error::no build.log"; exit 1; }
+          # Only real compiler/linker diagnostics, not source lines that happen
+          # to contain the word "error:" inside a string literal.
+          grep -aE '^[^ ]+:[0-9]+(:[0-9]+)?: (fatal )?error:|^make(\[[0-9]+\])?: \*\*\* .*Error [0-9]+|^ld(\.[a-z]+)?: error:|undefined reference to' build.log \
+            | sed -E 's#^.*/development/kernel/#kernel/#' \
+            | sort -u > errors.txt || true
+          echo "===== ALL ERRORS ($(wc -l < errors.txt)) ====="
+          cat errors.txt
+          echo "===== BY FILE ====="
+          sed -E 's/^([^:]+):.*/\1/' errors.txt | sort | uniq -c | sort -rn | head -40 || true
+          if [ -s errors.txt ]; then
+            echo "::error::build produced $(wc -l < errors.txt) unique error lines"
+            exit 1
+          fi
+          echo "OK: no compiler errors in build log"
 
       - name: Assert CONFIG_KSU made it into the final .config
         working-directory: kernel_ws
         run: |
           set -euo pipefail
-          CFG=out/kernel/.config
-          test -f "$CFG" || { echo "::error::$CFG missing"; exit 1; }
+          CFG=$(ls out/kernel/.config 2>/dev/null || ls out/.config 2>/dev/null || find out -maxdepth 3 -name .config 2>/dev/null | head -1 || true)
+          test -n "$CFG" || { echo "::error::no .config found under out/"; find out -maxdepth 3 -name '.config' 2>/dev/null | head; exit 1; }
+          echo "config: $CFG"
           echo "--- KSU lines ---"
           grep -E '^CONFIG_KSU' "$CFG" || echo "(none)"
-          grep -q '^CONFIG_KSU=y' "$CFG" || { echo "::error::CONFIG_KSU=y absent — BakaSU not built in"; exit 1; }
+          grep -q '^CONFIG_KSU=y' "$CFG" || { echo "::error::CONFIG_KSU=y absent - BakaSU not built in"; exit 1; }
           echo "--- vermagic inputs ---"
           grep -E '^CONFIG_LOCALVERSION=|^CONFIG_MODVERSIONS=' "$CFG"
+          echo "--- kernelsu object evidence ---"
+          find out/kernel/drivers/kernelsu -name '*.o' 2>/dev/null | head -10 || true
 
       - name: Verify vermagic of produced kernel
         working-directory: kernel_ws
         run: |
           set -euo pipefail
-          IMG=prebuilt/BOARD/6.1/Image
-          test -f "$IMG" || { echo "::error::$IMG missing"; exit 1; }
+          echo "--- produced artifacts ---"
+          ls -la prebuilt/FOGOS/6.1/ || true
+          IMG=$(ls prebuilt/FOGOS/6.1/Image 2>/dev/null || ls prebuilt/FOGOS/6.1/Image.gz 2>/dev/null || true)
+          test -n "$IMG" || { echo "::error::no Image/Image.gz in prebuilt/FOGOS/6.1"; exit 1; }
+          echo "kernel image: $IMG"
           strings -a "$IMG" | grep -m3 'Linux version' || true
           if strings -a "$IMG" | grep -q '6.1.145-android14-0-sedona'; then
             echo "OK: vermagic matches device kernel base"
           else
-            echo "::error::vermagic != 6.1.145-android14-0-sedona — vendor modules will fail to load"
+            echo "::error::vermagic != 6.1.145-android14-0-sedona - vendor modules will fail to load"
             exit 1
           fi
 
@@ -189,9 +237,11 @@ jobs:
         run: |
           set -euo pipefail
           test -f boot.img || { echo "::error::put the stock boot.img at the repo root"; exit 1; }
+          IMG=$(ls kernel_ws/prebuilt/FOGOS/6.1/Image 2>/dev/null || true)
+          test -n "$IMG" || { echo "::error::no kernel Image produced"; exit 1; }
           python3 repack_boot.py \
             --orig boot.img \
-            --kernel kernel_ws/prebuilt/BOARD/6.1/Image \
+            --kernel "$IMG" \
             --out boot-bakasu.img
           sha256sum boot-bakasu.img
           ls -la boot-bakasu.img
@@ -205,6 +255,7 @@ jobs:
           if-no-files-found: ignore
           path: |
             kernel_ws/build.log
+            kernel_ws/errors.txt
             kernel_ws/out/kernel/.config
 
       - name: Upload artifacts
@@ -215,5 +266,5 @@ jobs:
           if-no-files-found: error
           path: |
             boot-bakasu.img
-            kernel_ws/prebuilt/BOARD/6.1/Image
+            kernel_ws/prebuilt/FOGOS/6.1/Image
             kernel_ws/build.log
