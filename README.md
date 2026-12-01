@@ -10,6 +10,8 @@ dikerjakan:
 - ✅ Workflow ditulis dan **diperbaiki dari bug** yang saya temukan sendiri
 - ✅ Skrip repack `boot.img` **diuji nyata** — round-trip byte-identical
 - ✅ `boot.img` stock sudah disiapkan (SHA256 `FCA57BC7…`)
+- ✅ Jalur SUSFS diverifikasi statis: patch 6.1 ada, 15 simbol yang dibutuhkan
+  patch semuanya ada di BakaSU, dan `init.c` memanggil `susfs_init()`
 - ❌ Build kernel end-to-end **belum dijalankan**
 
 Menjalankan build-nya butuh akun GitHub-mu — itu langkah yang hanya bisa kamu
@@ -84,9 +86,31 @@ GitHub → **Actions** → *Build fogos kernel with Bakasu built-in* → **Run w
 | Input | Default | Keterangan |
 |---|---|---|
 | `bakasu_ref` | `main` | Branch/tag BakaSU. Ganti jika fork-mu beda |
+| `enable_susfs` | `yes` | `no` = kembali ke manual hook + `apply_ksu_hooks.py` |
+| `susfs_ref` | commit ter-pin | Branch/tag/commit `susfs4ksu`. Pin commit agar reproducible |
 
 Perkiraan: `repo sync` ~10 GB, build ~1.5–3 jam. Timeout diset 355 menit
 (batas job GitHub adalah 6 jam).
+
+### Kenapa build tidak lagi menunggu 45 menit untuk error sepele
+
+Dulu urutannya: `repo sync` → compile penuh → baru ketahuan ada yang salah.
+Sekarang ada dua gerbang murah sebelum compile:
+
+1. **Gerbang 0 (detik pertama).** Semua URL sumber SUSFS di-`curl` lebih dulu.
+   `susfs_ref` salah ketik atau patch tidak ada → gagal sebelum checkout.
+2. **Gerbang 1 (setelah sync, sebelum compile).** Patch SUSFS di-`patch
+   --dry-run --fuzz=3` ke kernel tree. Kalau ada hunk yang tidak kena, kamu
+   dapat nama file dan nomor hunk-nya dalam hitungan detik — bukan setelah
+   satu jam kompilasi.
+
+Selain itu `ccache` sekarang benar-benar dipakai (sebelumnya terpasang tapi
+tidak pernah dikonfigurasi, jadi setiap run mulai dari nol). Builder memanggil
+clang lewat path absolut, jadi workflow membuat direktori shim berisi
+`clang`/`clang++` yang meneruskan ke `ccache` dan symlink untuk tool LLVM
+lainnya. Cache-nya disimpan dengan `actions/cache`, jadi build kedua dan
+seterusnya jauh lebih cepat.
+
 
 ### Ambil hasil
 
@@ -129,7 +153,18 @@ fastboot flash boot_a boot-folkpatch.img
    `ubuntu-latest` punya LLVM 18 (default saat ini) — workflow memeriksanya
    lebih dulu dan gagal cepat kalau tidak ada.
 
-5. **SUSFS tidak didukung non-GKI.** Pakai `CONFIG_KSU_MANUAL_HOOK=y` saja.
+5. **SUSFS didukung, tapi lewat jalur berbeda.** BakaSU punya
+   `CONFIG_KSU_SUSFS` sendiri di `drivers/kernelsu/Kconfig`, dan opsi itu
+   berada di dalam blok `choice` yang sama dengan `CONFIG_KSU_MANUAL_HOOK`.
+   Artinya keduanya **saling eksklusif** — memilih SUSFS otomatis mematikan
+   manual hook. Patch kernel-side dari `susfs4ksu` branch
+   `gki-android14-6.1` yang mengisi hook sucompat-nya. Jangan pakai
+   `10_enable_susfs_for_ksu.patch`: itu untuk KernelSU upstream dan akan
+   mencabut `syscall_hook_manager.o` / `lsm_hook.o` milik BakaSU.
+
+   Konsekuensinya: saat SUSFS aktif, `apply_ksu_hooks.py` **tidak dijalankan**
+   (workflow melewatinya), dan fragmen config tidak boleh memuat
+   `CONFIG_KSU_MANUAL_HOOK*` sama sekali.
 
 6. **Ukuran.** Kernel stock 34,7 MB dari partisi 100 MB — ruang lega. Skrip
    tetap memperingatkan bila kernel baru melampaui batas.

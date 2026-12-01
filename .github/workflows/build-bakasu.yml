@@ -7,12 +7,52 @@ on:
         description: "BakaSU ref to integrate (branch/tag)"
         required: false
         default: "main"
+      enable_susfs:
+        description: "Integrate SUSFS (kernel-side patch)"
+        required: false
+        type: choice
+        options: ["yes", "no"]
+        default: "yes"
+      susfs_ref:
+        description: "susfs4ksu ref (branch/tag/commit)"
+        required: false
+        default: "795ea7abd1049927665d36935b546a13a9d04a4f"
+
+env:
+  # Pinned by default: the branch moves, and this patch is context-sensitive
+  # against a vendor tree that also moves.
+  SUSFS_PATCH: kernel_patches/50_add_susfs_in_gki-android14-6.1.patch
+  SUSFS_BASE: https://gitlab.com/simonpunk/susfs4ksu/-/raw
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
+      # ---------------------------------------------------------------- gate 0
+      # Seconds, not minutes. A typo'd ref or an unreachable patch must not
+      # cost a 10 GB repo sync followed by a 45 min compile.
+      - name: Preflight - validate SUSFS sources are reachable
+        if: inputs.enable_susfs == 'yes'
+        env:
+          REF: ${{ inputs.susfs_ref }}
+        run: |
+          set -euo pipefail
+          for p in \
+            "$SUSFS_PATCH" \
+            kernel_patches/fs/susfs.c \
+            kernel_patches/include/linux/susfs.h \
+            kernel_patches/include/linux/susfs_def.h
+          do
+            url="$SUSFS_BASE/$REF/$p"
+            if ! curl -fsSL --max-time 30 -o /dev/null "$url"; then
+              echo "::error::cannot fetch $url"
+              echo "::error::check the susfs_ref input - it must be a branch, tag or commit of susfs4ksu"
+              exit 1
+            fi
+            echo "ok: $p"
+          done
+
       - name: Checkout this repo
         uses: actions/checkout@v4
 
@@ -41,11 +81,36 @@ jobs:
             bc bison build-essential ccache clang-18 cpio curl \
             device-tree-compiler flex g++-multilib gcc-multilib git gnupg \
             gperf libelf-dev lld-18 llvm-18 lz4 libssl-dev libxml2-utils \
-            lzop python3 python3-pip python-is-python3 rsync unzip zip \
+            lzop patch python3 python3-pip python-is-python3 rsync unzip zip \
             zlib1g-dev libclang-18-dev libclang-dev dwarves libc6-dev-i386
           # The tree targets clang 18.1.3; anything newer changes codegen and
           # warning sets on a vendor kernel that predates it.
           /usr/lib/llvm-18/bin/clang --version | head -1
+
+      # -------------------------------------------------------------- ccache
+      # ccache was installed but never configured, so every run started cold
+      # and recompiled the whole tree from scratch.
+      - name: Configure ccache
+        run: |
+          set -euo pipefail
+          {
+            echo "CCACHE_DIR=$HOME/.ccache"
+            echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+            echo "CCACHE_NOHASHDIR=true"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CCACHE_COMPRESS=true"
+            echo "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime"
+            echo "CCACHE_MAXSIZE=2G"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$HOME/.ccache"
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-
 
       - name: Locate LLVM 18 (must be 18, not a newer fallback)
         id: llvm
@@ -57,8 +122,34 @@ jobs:
             ls -d /usr/lib/llvm-*/bin 2>/dev/null || true
             exit 1
           fi
-          echo "llvm_dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "real_llvm_dir=$DIR" >> "$GITHUB_OUTPUT"
           "$DIR/clang" --version | head -1
+
+      # The builder invokes "$LLVM_DIR/clang" by absolute path, so a ccache
+      # symlink on PATH would never be reached. Hand it a directory with the
+      # same layout instead: clang/clang++ route through ccache, every other
+      # tool (ld.lld, llvm-ar, ...) is a plain symlink to the real one.
+      - name: Build ccache shim toolchain
+        id: ccache_llvm
+        run: |
+          set -euo pipefail
+          REAL="${{ steps.llvm.outputs.real_llvm_dir }}"
+          SHIM="$HOME/llvm-ccache/bin"
+          mkdir -p "$SHIM"
+          for f in "$REAL"/*; do
+            b=$(basename "$f")
+            case "$b" in
+              clang|clang++) ;;
+              *) ln -sf "$f" "$SHIM/$b" ;;
+            esac
+          done
+          for b in clang clang++; do
+            printf '#!/bin/sh\nexec /usr/bin/ccache %s/%s "$@"\n' "$REAL" "$b" > "$SHIM/$b"
+            chmod +x "$SHIM/$b"
+          done
+          echo "llvm_dir=$SHIM" >> "$GITHUB_OUTPUT"
+          "$SHIM/clang" --version | head -1
+          ccache -s || true
 
       - name: Install repo tool
         run: |
@@ -89,7 +180,7 @@ jobs:
 
       - name: Sanity check builder plan
         working-directory: kernel_ws
-        run: ./build.sh FOGOS --plan --llvm "${{ steps.llvm.outputs.llvm_dir }}"
+        run: ./build.sh FOGOS --plan --llvm "${{ steps.ccache_llvm.outputs.llvm_dir }}"
 
       - name: Integrate BakaSU into kernel tree
         working-directory: kernel_ws
@@ -104,22 +195,163 @@ jobs:
 
           curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/${BAKASU_REF}/kernel/setup.sh" | bash
 
+          # BakaSU ships its own CONFIG_KSU_SUSFS. Confirm that before relying
+          # on it: a BakaSU ref predating SUSFS support would otherwise fail at
+          # the very end of the compile, or silently build without SUSFS.
+          grep -q 'config KSU_SUSFS' drivers/kernelsu/Kconfig \
+            || { echo "::error::BakaSU ref '${BAKASU_REF}' has no 'config KSU_SUSFS' in drivers/kernelsu/Kconfig"; exit 1; }
+          echo "ok: BakaSU Kconfig exposes KSU_SUSFS"
+
+      # -------------------------------------------------------- gate 1: SUSFS
+      # Everything below is seconds of work. Running it here means a patch that
+      # no longer applies costs two minutes instead of a full compile.
+      - name: Preflight + apply SUSFS kernel patch
+        if: inputs.enable_susfs == 'yes'
+        working-directory: kernel_ws
+        env:
+          REF: ${{ inputs.susfs_ref }}
+        run: |
+          set -euo pipefail
+          K="$PWD/development/kernel"
+          D="$GITHUB_WORKSPACE/susfs"
+          mkdir -p "$D/fs" "$D/include/linux"
+
+          for spec in \
+            "$SUSFS_PATCH|$D/susfs.patch" \
+            "kernel_patches/fs/susfs.c|$D/fs/susfs.c" \
+            "kernel_patches/include/linux/susfs.h|$D/include/linux/susfs.h" \
+            "kernel_patches/include/linux/susfs_def.h|$D/include/linux/susfs_def.h"
+          do
+            src=${spec%%|*}; dst=${spec##*|}
+            curl -fsSL --max-time 60 -o "$dst" "$SUSFS_BASE/$REF/$src"
+          done
+          echo "--- fetched ---"
+          ls -l "$D/susfs.patch" "$D/fs/susfs.c" "$D/include/linux/susfs.h" "$D/include/linux/susfs_def.h"
+
+          echo "--- dry-run: can the patch land? ---"
+          # This is a vendor tree, not the GKI tree the patch was authored
+          # against, so a hunk may be offset by a few lines. -F3 fuzz tolerates
+          # that; a genuinely missing anchor still fails, in seconds.
+          cd "$K"
+          if ! patch -p1 --dry-run --forward --fuzz=3 < "$D/susfs.patch" \
+                 > "$GITHUB_WORKSPACE/preflight-susfs.txt" 2>&1; then
+            cat "$GITHUB_WORKSPACE/preflight-susfs.txt"
+            echo "::error::SUSFS patch does not apply to this kernel tree"
+            echo "::error::the failing hunks are listed above; no compile was started"
+            exit 1
+          fi
+          echo "ok: SUSFS patch applies"
+
+          echo "--- applying ---"
+          find . -name '*.rej' -delete 2>/dev/null || true
+          patch -p1 --forward --fuzz=3 < "$D/susfs.patch" || true
+
+          REJ=$(find . -name '*.rej' 2>/dev/null || true)
+          if [ -n "$REJ" ]; then
+            echo "$REJ"
+            echo "::error::patch left reject files - hunks did not apply"
+            exit 1
+          fi
+          echo "ok: no reject files"
+
+          cp "$D/fs/susfs.c" "$K/fs/susfs.c"
+          cp "$D/include/linux/susfs.h" "$K/include/linux/susfs.h"
+          cp "$D/include/linux/susfs_def.h" "$K/include/linux/susfs_def.h"
+
+          test -f "$K/fs/susfs.c" || { echo "::error::fs/susfs.c missing"; exit 1; }
+          test -f "$K/include/linux/susfs.h" || { echo "::error::include/linux/susfs.h missing"; exit 1; }
+          test -f "$K/include/linux/susfs_def.h" || { echo "::error::include/linux/susfs_def.h missing"; exit 1; }
+          grep -q 'susfs_init' "$K/fs/susfs.c" || { echo "::error::susfs_init not found in fs/susfs.c"; exit 1; }
+          grep -q 'CONFIG_KSU_SUSFS' "$K/fs/Makefile" || { echo "::error::fs/Makefile not wired to CONFIG_KSU_SUSFS"; exit 1; }
+          grep -q 'susfs' "$K/fs/namei.c" || { echo "::error::fs/namei.c not patched"; exit 1; }
+
+          echo "--- SUSFS_VERSION ---"
+          grep -E '^#define SUSFS_VERSION' "$K/include/linux/susfs.h" || true
+
+          # The patch declares and calls BakaSU symbols that live in the
+          # drivers/kernelsu tree. If a BakaSU ref renames or drops one of
+          # them, the failure only shows up as an undefined reference at the
+          # very end of the link - an hour in. Check them now instead.
+          echo "--- verifying SUSFS<->BakaSU symbol contract ---"
+          KSU="$K/drivers/kernelsu"
+          missing=0
+          for sym in \
+            ksu_handle_execveat \
+            ksu_handle_post_execveat \
+            ksu_handle_execveat_sucompat \
+            ksu_handle_post_execveat_sucompat \
+            ksu_handle_faccessat \
+            ksu_handle_stat \
+            ksu_handle_sys_reboot \
+            ksu_handle_setresuid \
+            ksu_handle_vfs_fstat \
+            ksu_handle_input_handle_event \
+            __ksu_is_allow_uid_for_current \
+            ksu_is_init_rc_hook_enabled \
+            ksu_su_compat_enabled \
+            ksu_setup_preinit_file \
+            ksu_preinit_handle_post_execveat
+          do
+            if grep -rqw "$sym" "$KSU" 2>/dev/null; then
+              echo "ok: $sym"
+            else
+              echo "::error::$sym is required by the SUSFS patch but not defined anywhere under drivers/kernelsu"
+              missing=$((missing+1))
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::$missing required symbol(s) missing - this BakaSU ref is incompatible with the SUSFS patch"
+            exit 1
+          fi
+          echo "ok: all required symbols present"
+
+          echo "--- changed files ---"
+          git -C "$K" status --porcelain | head -40
+
+      - name: Write kernel config fragment
+        working-directory: kernel_ws
+        env:
+          SUSFS: ${{ inputs.enable_susfs }}
+        run: |
+          set -euo pipefail
           # The builder merges, in order, the fragments below (last wins).
           # Device-specific fragment is merged LAST, so CONFIG_KSU must live there.
           F="arch/arm64/configs/vendor/ext_config/moto-blair-fogos.config"
+          cd development/kernel
           test -f "$F" || { echo "::error::$F not found"; exit 1; }
 
-          sed -i '/^CONFIG_KSU/d;/^CONFIG_KSU_MANUAL_HOOK/d' "$F"
+          sed -i '/^CONFIG_KSU/d' "$F"
           {
             echo ""
-            echo "# BakaSU built-in (non-GKI requires manual hook)"
             echo "CONFIG_KSU=y"
-            echo "CONFIG_KSU_MANUAL_HOOK=y"
-            echo ""
-            echo "# Kernel < 6.8: these three are provided by LSM / input_handler"
-            echo "CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y"
-            echo "CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y"
-            echo "CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y"
+
+            if [ "$SUSFS" = "yes" ]; then
+              # KSU_SUSFS and KSU_MANUAL_HOOK are alternatives inside the same
+              # Kconfig "choice": selecting SUSFS deselects the manual hook, and
+              # simonpunk's patch must not be combined with hand-written
+              # sucompat hooks. So no CONFIG_KSU_MANUAL_HOOK* option may appear.
+              echo ""
+              echo "# SUSFS provides the inline syscall hook, replacing manual hook"
+              echo "CONFIG_KSU_SUSFS=y"
+              echo "CONFIG_KSU_SUSFS_SUS_PATH=y"
+              echo "CONFIG_KSU_SUSFS_SUS_MOUNT=y"
+              echo "CONFIG_KSU_SUSFS_SUS_KSTAT=y"
+              echo "CONFIG_KSU_SUSFS_SPOOF_UNAME=y"
+              echo "CONFIG_KSU_SUSFS_ENABLE_LOG=y"
+              echo "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y"
+              echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
+              echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y"
+              echo "CONFIG_KSU_SUSFS_SUS_MAP=y"
+              echo "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
+            else
+              echo "CONFIG_KSU_MANUAL_HOOK=y"
+              echo ""
+              echo "# Kernel < 6.8: these three are provided by LSM / input_handler"
+              echo "CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y"
+              echo "CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y"
+              echo "CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y"
+            fi
+
             echo ""
             echo "# Newer clang emits warnings this 6.1 vendor tree predates;"
             echo "# CONFIG_WERROR would make them fatal."
@@ -137,9 +369,26 @@ jobs:
           } >> "$F"
 
           echo "--- tail of $F ---"
-          tail -8 "$F"
+          tail -20 "$F"
+
+          # Guard the realistic mistake: the builder merges several fragments
+          # and the last one wins, so a CONFIG_KSU_MANUAL_HOOK left behind in an
+          # earlier fragment would silently fight the Kconfig choice. Scan the
+          # whole chain, not just the file we just wrote.
+          if [ "$SUSFS" = "yes" ]; then
+            BAD=$(grep -rn '^CONFIG_KSU_MANUAL_HOOK' \
+                    arch/arm64/configs/vendor/ext_config/ \
+                    arch/arm64/configs/vendor/blair_GKI.config 2>/dev/null || true)
+            if [ -n "$BAD" ]; then
+              echo "$BAD"
+              echo "::error::CONFIG_KSU_MANUAL_HOOK* appears in the merged config chain while SUSFS is enabled"
+              exit 1
+            fi
+            echo "ok: no CONFIG_KSU_MANUAL_HOOK anywhere in the config chain"
+          fi
 
       - name: Apply BakaSU manual hooks
+        if: inputs.enable_susfs != 'yes'
         working-directory: kernel_ws
         run: |
           set -euo pipefail
@@ -210,10 +459,13 @@ jobs:
           PY
           grep -n -A2 'protected_h' build/prebuilt.py
 
+      - name: ccache statistics (before build)
+        run: ccache -s || true
+
       - name: Build FOGOS kernel
         working-directory: kernel_ws
         env:
-          LLVM_DIR: ${{ steps.llvm.outputs.llvm_dir }}
+          LLVM_DIR: ${{ steps.ccache_llvm.outputs.llvm_dir }}
           WERROR: "0"
           KCFLAGS: "-Wno-error"
           HOSTCFLAGS: "-Wno-error"
@@ -225,6 +477,9 @@ jobs:
           ./build.sh FOGOS --jobs "$(nproc)" --llvm "$LLVM_DIR" 2>&1 | tee build.log || true
           echo "--- artifacts ---"
           ls -la prebuilt/FOGOS/6.1/ 2>/dev/null | head -40 || true
+
+      - name: ccache statistics (after build)
+        run: ccache -s || true
 
       - name: Collect every error from the build log
         working-directory: kernel_ws
@@ -248,6 +503,8 @@ jobs:
 
       - name: Assert CONFIG_KSU made it into the final .config
         working-directory: kernel_ws
+        env:
+          SUSFS: ${{ inputs.enable_susfs }}
         run: |
           set -euo pipefail
           CFG=$(ls out/kernel/.config 2>/dev/null || ls out/.config 2>/dev/null || find out -maxdepth 3 -name .config 2>/dev/null | head -1 || true)
@@ -256,6 +513,17 @@ jobs:
           echo "--- KSU lines ---"
           grep -E '^CONFIG_KSU' "$CFG" || echo "(none)"
           grep -q '^CONFIG_KSU=y' "$CFG" || { echo "::error::CONFIG_KSU=y absent - BakaSU not built in"; exit 1; }
+
+          if [ "$SUSFS" = "yes" ]; then
+            grep -q '^CONFIG_KSU_SUSFS=y' "$CFG" \
+              || { echo "::error::CONFIG_KSU_SUSFS=y absent - SUSFS not built in"; exit 1; }
+            if grep -q '^CONFIG_KSU_MANUAL_HOOK=y' "$CFG"; then
+              echo "::error::CONFIG_KSU_MANUAL_HOOK=y - conflicts with SUSFS"
+              exit 1
+            fi
+            echo "OK: SUSFS enabled, manual hook off"
+          fi
+
           echo "--- vermagic inputs ---"
           grep -E '^CONFIG_LOCALVERSION=|^CONFIG_MODVERSIONS=' "$CFG"
           echo "--- module signing / protection ---"
@@ -275,6 +543,8 @@ jobs:
           echo "OK: gki_module.o absent - protection code not built"
           echo "--- kernelsu object evidence ---"
           find out/kernel/drivers/kernelsu -name '*.o' 2>/dev/null | head -10 || true
+          echo "--- susfs object evidence ---"
+          find out/kernel/fs -name 'susfs.o' 2>/dev/null | head -3 || echo "(no susfs.o)"
 
       - name: Verify vermagic of produced kernel
         working-directory: kernel_ws
@@ -317,6 +587,7 @@ jobs:
             kernel_ws/build.log
             kernel_ws/errors.txt
             kernel_ws/out/kernel/.config
+            preflight-susfs.txt
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
