@@ -117,13 +117,25 @@ jobs:
             echo "CONFIG_KSU=y"
             echo "CONFIG_KSU_MANUAL_HOOK=y"
             echo ""
+            echo "# Kernel < 6.8: these three are provided by LSM / input_handler"
+            echo "CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y"
+            echo "CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y"
+            echo "CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y"
+            echo ""
             echo "# Newer clang emits warnings this 6.1 vendor tree predates;"
             echo "# CONFIG_WERROR would make them fatal."
             echo "# CONFIG_WERROR is not set"
           } >> "$F"
 
           echo "--- tail of $F ---"
-          tail -5 "$F"
+          tail -8 "$F"
+
+      - name: Apply BakaSU manual hooks
+        working-directory: kernel_ws
+        run: |
+          set -euo pipefail
+          cp "$GITHUB_WORKSPACE/apply_ksu_hooks.py" .
+          python3 apply_ksu_hooks.py development/kernel
 
       - name: Build FOGOS kernel
         working-directory: kernel_ws
