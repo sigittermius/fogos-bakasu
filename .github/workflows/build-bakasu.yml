@@ -38,25 +38,24 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache cpio curl device-tree-compiler \
-            flex g++-multilib gcc-multilib git gnupg gperf libelf-dev \
-            lz4 libssl-dev libxml2-utils lzop python3 \
-            python3-pip python-is-python3 rsync unzip zip zlib1g-dev \
-            libclang-18-dev libclang-dev dwarves libc6-dev-i386
+            bc bison build-essential ccache clang-18 cpio curl \
+            device-tree-compiler flex g++-multilib gcc-multilib git gnupg \
+            gperf libelf-dev lld-18 llvm-18 lz4 libssl-dev libxml2-utils \
+            lzop python3 python3-pip python-is-python3 rsync unzip zip \
+            zlib1g-dev libclang-18-dev libclang-dev dwarves libc6-dev-i386
+          # The tree targets clang 18.1.3; anything newer changes codegen and
+          # warning sets on a vendor kernel that predates it.
+          /usr/lib/llvm-18/bin/clang --version | head -1
 
-      - name: Locate LLVM 18 (builder default is /usr/lib/llvm-18/bin)
+      - name: Locate LLVM 18 (must be 18, not a newer fallback)
         id: llvm
         run: |
           set -euo pipefail
-          if [ -x /usr/lib/llvm-18/bin/clang ]; then
-            DIR=/usr/lib/llvm-18/bin
-          else
-            CAND=$(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V | tail -1 || true)
-            if [ -z "$CAND" ]; then
-              echo "::error::no LLVM found in /usr/lib/llvm-*/bin"
-              exit 1
-            fi
-            DIR=$CAND
+          DIR=/usr/lib/llvm-18/bin
+          if [ ! -x "$DIR/clang" ]; then
+            echo "::error::$DIR/clang missing - the tree requires clang 18.1.3"
+            ls -d /usr/lib/llvm-*/bin 2>/dev/null || true
+            exit 1
           fi
           echo "llvm_dir=$DIR" >> "$GITHUB_OUTPUT"
           "$DIR/clang" --version | head -1
