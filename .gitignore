@@ -1,0 +1,6 @@
+# boot.img is fetched from the release asset, not committed
+boot.img
+*.img
+!*.img.keep
+.gh_token
+__pycache__/

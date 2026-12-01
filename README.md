@@ -1,0 +1,152 @@
+# Bakasu Built-in untuk fogos — Build via GitHub Actions
+
+## Status jujur
+
+Saya **belum menjalankan build ini**. Saya tidak punya akses ke akun GitHub-mu,
+dan mesin ini bukan Linux (tidak ada git/gh/python/make/clang). Yang sudah
+dikerjakan:
+
+- ✅ Semua input terverifikasi (source tree, manifest, config kernel)
+- ✅ Workflow ditulis dan **diperbaiki dari bug** yang saya temukan sendiri
+- ✅ Skrip repack `boot.img` **diuji nyata** — round-trip byte-identical
+- ✅ `boot.img` stock sudah disiapkan (SHA256 `FCA57BC7…`)
+- ❌ Build kernel end-to-end **belum dijalankan**
+
+Menjalankan build-nya butuh akun GitHub-mu — itu langkah yang hanya bisa kamu
+lakukan, dan memang sebaiknya begitu (ini kernel perangkatmu).
+
+## Temuan yang diverifikasi
+
+| Item | Status |
+|---|---|
+| Source kernel 6.1 | `Motorola-Sedona61/kernel_motorola_sm6375-6.1` branch `lineage-24.0` — `VERSION=6 PATCHLEVEL=1 SUBLEVEL=145` |
+| Basis | Motorola `MMI-W1UOS36H.35-39-7` Linux 6.1.145 |
+| Manifest | `kernel_manifest/main/default.xml` — 25 proyek, semua commit ter-pin |
+| Defconfig | **merge chain**: `gki_defconfig` → `vendor/blair_GKI.config` → `vendor/ext_config/moto-blair.config` → `vendor/ext_config/moto-blair-fogos.config` |
+| Config kernel asli | `../kernel-fogos-config.txt` (8.226 baris, dari IKCONFIG) |
+| Prasyarat hook | `CONFIG_KRETPROBES=y`, `CONFIG_HAVE_SYSCALL_TRACEPOINTS=y` |
+| Signing | `CONFIG_MODULE_SIG_FORCE` tidak diset |
+
+> **Jangan pakai** `Motorola-SM6375-Devs/android_kernel_motorola_sm6375`
+> (branch `fourteen`/`fifteen`/`sixteen`) — itu **Linux 5.4.x**, bukan kernel
+> device ini.
+
+## Bug yang saya temukan dan perbaiki
+
+Versi pertama workflow saya menebak defconfig dengan grep lalu menyuntik
+`CONFIG_KSU=y` ke **semua** file config. Itu salah, karena
+`build_kernel.py` memakai `merge_config.sh` dengan urutan tetap dan
+**fragment terakhir menang**. Menyuntik ke file yang salah = `CONFIG_KSU`
+hilang ditelan fragment berikutnya.
+
+Versi sekarang:
+
+1. Menyuntik hanya ke `vendor/ext_config/moto-blair-fogos.config` (fragment terakhir)
+2. Membaca `out/kernel/.config` hasil build dan **gagal keras** jika `CONFIG_KSU=y` tidak ada
+3. Memverifikasi vermagic `6.1.145-android14-0-sedona` dan gagal jika tidak cocok
+
+## Cara pakai
+
+### Prasyarat di repo
+
+`boot.img` stock sudah ada di folder ini. Struktur yang di-push:
+
+```
+boot.img                                 # 100.663.296 B, SHA256 FCA57BC7…
+repack_boot.py
+README.md
+.github/workflows/build-bakasu.yml
+```
+
+### Push ke GitHub
+
+```bash
+git init
+git add -A
+git commit -m "Bakasu built-in build pipeline for fogos"
+git remote add origin https://github.com/<kamu>/fogos-bakasu.git
+git push -u origin main
+```
+
+Repo publik = Actions gratis. 100 MB `boot.img` masih di bawah batas 100 MB
+per file, tapi kalau Git menolak, pakai Git LFS:
+
+```bash
+git lfs install
+git lfs track "boot.img"
+git add .gitattributes
+```
+
+### Jalankan
+
+GitHub → **Actions** → *Build fogos kernel with Bakasu built-in* → **Run workflow**.
+
+| Input | Default | Keterangan |
+|---|---|---|
+| `bakasu_ref` | `main` | Branch/tag BakaSU. Ganti jika fork-mu beda |
+
+Perkiraan: `repo sync` ~10 GB, build ~1.5–3 jam. Timeout diset 355 menit
+(batas job GitHub adalah 6 jam).
+
+### Ambil hasil
+
+Artifact `fogos-bakasu` → `boot-bakasu.img`, `Image`, `build.log`.
+
+## Sebelum flash
+
+```bash
+fastboot boot boot-bakasu.img
+```
+
+Boot dari RAM tanpa menyentuh `boot_a`. Kalau berhasil dan Manager mendeteksi
+root, baru:
+
+```bash
+fastboot flash boot_a boot-bakasu.img
+```
+
+Rollback (simpan dulu):
+
+```bash
+fastboot flash boot_a boot-folkpatch.img
+```
+
+## Jebakan
+
+1. **Vermagic wajib identik.** Kalau berbeda, 309 modul `vendor_dlkm` + 69 modul
+   `vendor_boot` gagal dimuat → kamera, Wi-Fi, audio, sensor mati. Workflow
+   sudah menolak build dengan vermagic salah.
+
+2. **AVB footer disalin apa adanya.** `repack_boot.py` mempertahankan region
+   footer asli. `vbmeta` ROM ini sudah `flags=0x3` (verification + hashtree
+   disabled), jadi jangan aktifkan verifikasi.
+
+3. **Ramdisk tidak disentuh.** Bakasu built-in hidup di kernel; ramdisk stock
+   (`07C2DF07…`, 1.442.001 B) dipakai ulang byte-per-byte dan diverifikasi
+   round-trip oleh skrip.
+
+4. **Toolchain.** Builder memakai `/usr/lib/llvm-18/bin` + pahole. Runner
+   `ubuntu-latest` punya LLVM 18 (default saat ini) — workflow memeriksanya
+   lebih dulu dan gagal cepat kalau tidak ada.
+
+5. **SUSFS tidak didukung non-GKI.** Pakai `CONFIG_KSU_MANUAL_HOOK=y` saja.
+
+6. **Ukuran.** Kernel stock 34,7 MB dari partisi 100 MB — ruang lega. Skrip
+   tetap memperingatkan bila kernel baru melampaui batas.
+
+## Ukuran keberhasilan
+
+- `/proc/ksu` ada
+- `ksud` berjalan
+- Manager Bakasu: "terpasang"
+- `su` via Manager berfungsi
+
+Bootloop → pulihkan dengan `boot-folkpatch.img`.
+Modul vendor mati → vermagic, cek `build.log`.
+
+## Catatan terbuka
+
+Apakah fork **Bakasu Nova v3.0.0** yang kamu pakai masih menyertakan jalur
+built-in non-GKI belum saya verifikasi — saya tidak punya akses ke repo itu.
+Dokumentasi resmi BakaSU menyatakan non-GKI didukung untuk built-in, tetapi
+fork bisa berbeda. Ganti input `bakasu_ref` sesuai branch fork-mu.
