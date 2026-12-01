@@ -137,6 +137,13 @@ jobs:
           cp "$GITHUB_WORKSPACE/apply_ksu_hooks.py" .
           python3 apply_ksu_hooks.py development/kernel
 
+          # modules.py drives every vendor module build with its own KCFLAGS
+          # (WARN const), overriding our KCFLAGS env. Add the enum-cast flag
+          # there so all out-of-tree modules tolerate newer clang.
+          sed -i "s/^WARN = '-Wno-error=format -Wno-error=missing-prototypes'/WARN = '-Wno-error=format -Wno-error=missing-prototypes -Wno-error=implicit-enum-enum-cast'/" \
+            build/modules.py
+          grep -n '^WARN =' build/modules.py
+
       - name: Build FOGOS kernel
         working-directory: kernel_ws
         env:
@@ -144,7 +151,7 @@ jobs:
           # host tools (resolve_btfids/libbpf) fail on newer clang with
           # -Werror,-Wincompatible-pointer-types-discards-qualifiers
           WERROR: "0"
-          KCFLAGS: "-Wno-error"
+          KCFLAGS: "-Wno-error -Wno-error=implicit-enum-enum-cast"
           HOSTCFLAGS: "-Wno-error=incompatible-pointer-types-discards-qualifiers"
         run: |
           set -o pipefail
