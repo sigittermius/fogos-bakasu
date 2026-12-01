@@ -248,21 +248,44 @@ jobs:
 
           echo "--- dry-run: can the patch land? ---"
           # This is a vendor tree, not the GKI tree the patch was authored
-          # against, so a hunk may be offset by a few lines. -F3 fuzz tolerates
-          # that; a genuinely missing anchor still fails, in seconds.
+          # against, so hunks land offset by a few lines; -F3 fuzz absorbs that.
+          # The one hunk that can never land is repaired right after, by name.
           cd "$K"
-          if ! patch -p1 --dry-run --forward --fuzz=3 < "$D/susfs.patch" \
-                 > "$GITHUB_WORKSPACE/preflight-susfs.txt" 2>&1; then
+          patch -p1 --dry-run --forward --fuzz=3 < "$D/susfs.patch" \
+            > "$GITHUB_WORKSPACE/preflight-susfs.txt" 2>&1 || true
+
+          # fs/namespace.c hunk #1 carries the GKI-only
+          #     #include <trace/hooks/blk.h>
+          # as *context*, and this Motorola tree does not have that include.
+          # fuzz only trims context at a hunk's edges, never in the middle, so
+          # this one hunk always fails while its nine siblings apply. Anything
+          # else failing is a real incompatibility and must stop the run here,
+          # in seconds, instead of an hour into a compile.
+          EXPECTED="fs/namespace.c#1"
+          failed=$(awk '
+            /^checking file / { f = $3 }
+            /^Hunk #[0-9]+ FAILED/ { n = $2; sub(/^#/, "", n); print f "#" n }
+          ' "$GITHUB_WORKSPACE/preflight-susfs.txt")
+          unexpected=""
+          for h in $failed; do
+            [ "$h" = "$EXPECTED" ] || unexpected="$unexpected $h"
+          done
+          if [ -n "$unexpected" ]; then
             cat "$GITHUB_WORKSPACE/preflight-susfs.txt"
-            echo "::error::SUSFS patch does not apply to this kernel tree"
-            echo "::error::the failing hunks are listed above; no compile was started"
+            echo "::error::unexpected failing hunk(s):$unexpected"
+            echo "::error::only $EXPECTED is repaired automatically; no compile was started"
             exit 1
           fi
-          echo "ok: SUSFS patch applies"
+          echo "ok: dry-run clean apart from $EXPECTED (repaired next)"
 
           echo "--- applying ---"
           find . -name '*.rej' -delete 2>/dev/null || true
           patch -p1 --forward --fuzz=3 < "$D/susfs.patch" || true
+
+          echo "--- repairing $EXPECTED ---"
+          # Takes the added lines straight out of the patch and inserts them at
+          # the two anchors the hunk targets, then drops the .rej file.
+          python3 "$GITHUB_WORKSPACE/susfs_fixup.py" --kernel "$K" --patch "$D/susfs.patch"
 
           REJ=$(find . -name '*.rej' 2>/dev/null || true)
           if [ -n "$REJ" ]; then
@@ -282,6 +305,10 @@ jobs:
           grep -q 'susfs_init' "$K/fs/susfs.c" || { echo "::error::susfs_init not found in fs/susfs.c"; exit 1; }
           grep -q 'CONFIG_KSU_SUSFS' "$K/fs/Makefile" || { echo "::error::fs/Makefile not wired to CONFIG_KSU_SUSFS"; exit 1; }
           grep -q 'susfs' "$K/fs/namei.c" || { echo "::error::fs/namei.c not patched"; exit 1; }
+          grep -q '#include <linux/susfs_def.h>' "$K/fs/namespace.c" \
+            || { echo "::error::fs/namespace.c missing the susfs_def.h include"; exit 1; }
+          grep -q '#define CL_COPY_MNT_NS BIT(25)' "$K/fs/namespace.c" \
+            || { echo "::error::fs/namespace.c missing CL_COPY_MNT_NS"; exit 1; }
 
           echo "--- SUSFS_VERSION ---"
           grep -E '^#define SUSFS_VERSION' "$K/include/linux/susfs.h" || true

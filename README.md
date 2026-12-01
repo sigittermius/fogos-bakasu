@@ -104,6 +104,14 @@ Sekarang ada dua gerbang murah sebelum compile:
    dapat nama file dan nomor hunk-nya dalam hitungan detik — bukan setelah
    satu jam kompilasi.
 
+   Satu hunk diizinkan gagal: `fs/namespace.c` #1 memakai baris GKI
+   `#include <trace/hooks/blk.h>` sebagai *context*, dan tree Motorola tidak
+   punya include itu — `--fuzz` hanya memangkas context di tepi hunk, tidak di
+   tengah. `susfs_fixup.py` mengambil blok `+` dari patch itu sendiri lalu
+   menyisipkannya di dua anchor yang dituju hunk tersebut, jadi teksnya tidak
+   di-hard-code dan `susfs_ref` lain tetap jalan. Hunk lain yang gagal tetap
+   menghentikan run.
+
 Selain itu `ccache` sekarang benar-benar dipakai (sebelumnya terpasang tapi
 tidak pernah dikonfigurasi, jadi setiap run mulai dari nol). Builder memanggil
 clang lewat path absolut, jadi workflow membuat direktori shim berisi
