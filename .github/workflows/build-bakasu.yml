@@ -40,9 +40,26 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ccache cpio curl device-tree-compiler \
             flex g++-multilib gcc-multilib git gnupg gperf libelf-dev \
-            liblz4-tool libssl-dev libxml2 libxml2-utils lzop python3 \
+            lz4 libssl-dev libxml2-utils lzop python3 \
             python3-pip python-is-python3 rsync unzip zip zlib1g-dev \
             libclang-18-dev libclang-dev dwarves libc6-dev-i386
+
+      - name: Locate LLVM 18 (builder default is /usr/lib/llvm-18/bin)
+        id: llvm
+        run: |
+          set -euo pipefail
+          if [ -x /usr/lib/llvm-18/bin/clang ]; then
+            DIR=/usr/lib/llvm-18/bin
+          else
+            CAND=$(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V | tail -1 || true)
+            if [ -z "$CAND" ]; then
+              echo "::error::no LLVM found in /usr/lib/llvm-*/bin"
+              exit 1
+            fi
+            DIR=$CAND
+          fi
+          echo "llvm_dir=$DIR" >> "$GITHUB_OUTPUT"
+          "$DIR/clang" --version | head -1
 
       - name: Install repo tool
         run: |
@@ -50,15 +67,6 @@ jobs:
           curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo > "$HOME/bin/repo"
           chmod a+x "$HOME/bin/repo"
           echo "$HOME/bin" >> "$GITHUB_PATH"
-
-      - name: Verify LLVM 18 present (builder pins /usr/lib/llvm-18)
-        run: |
-          if [ ! -x /usr/lib/llvm-18/bin/clang ]; then
-            echo "::error::LLVM 18 missing at /usr/lib/llvm-18/bin — builder default path"
-            ls -la /usr/lib/ | grep -i llvm || true
-            exit 1
-          fi
-          /usr/lib/llvm-18/bin/clang --version | head -1
 
       - name: repo init (pinned manifest)
         run: |
@@ -82,7 +90,7 @@ jobs:
 
       - name: Sanity check builder plan
         working-directory: kernel_ws
-        run: ./build.sh FOGOS --plan
+        run: ./build.sh FOGOS --plan --llvm "${{ steps.llvm.outputs.llvm_dir }}"
 
       - name: Integrate BakaSU into kernel tree
         working-directory: kernel_ws
@@ -115,9 +123,11 @@ jobs:
 
       - name: Build FOGOS kernel
         working-directory: kernel_ws
+        env:
+          LLVM_DIR: ${{ steps.llvm.outputs.llvm_dir }}
         run: |
           set -o pipefail
-          ./build.sh FOGOS --jobs "$(nproc)" 2>&1 | tee build.log
+          ./build.sh FOGOS --jobs "$(nproc)" --llvm "$LLVM_DIR" 2>&1 | tee build.log
           echo "--- artifacts ---"
           ls -la prebuilt/BOARD/6.1/ 2>/dev/null | head -40
 
