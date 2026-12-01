@@ -116,6 +116,10 @@ jobs:
             echo "# BakaSU built-in (non-GKI requires manual hook)"
             echo "CONFIG_KSU=y"
             echo "CONFIG_KSU_MANUAL_HOOK=y"
+            echo ""
+            echo "# Newer clang emits warnings this 6.1 vendor tree predates;"
+            echo "# CONFIG_WERROR would make them fatal."
+            echo "# CONFIG_WERROR is not set"
           } >> "$F"
 
           echo "--- tail of $F ---"
@@ -128,7 +132,7 @@ jobs:
           # host tools (resolve_btfids/libbpf) fail on newer clang with
           # -Werror,-Wincompatible-pointer-types-discards-qualifiers
           WERROR: "0"
-          KCFLAGS: "-Wno-error=incompatible-pointer-types-discards-qualifiers"
+          KCFLAGS: "-Wno-error"
           HOSTCFLAGS: "-Wno-error=incompatible-pointer-types-discards-qualifiers"
         run: |
           set -o pipefail
