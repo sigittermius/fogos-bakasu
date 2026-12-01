@@ -124,6 +124,16 @@ jobs:
             echo "# Newer clang emits warnings this 6.1 vendor tree predates;"
             echo "# CONFIG_WERROR would make them fatal."
             echo "# CONFIG_WERROR is not set"
+            echo ""
+            echo "# Qualcomm MODULE_SIG_PROTECT rejects any module that exports a"
+            echo "# 'protected' symbol unless it is signed with this kernel's key."
+            echo "# The vendor modules on vendor_dlkm are signed by Motorola (or not"
+            echo "# at all), so the check fails with -EPERM and cascades:"
+            echo "#   rfkill/libarc4/tipc      -> EPERM"
+            echo "#   cfg80211/mac80211/wlan   -> ENOENT (missing dependency)"
+            echo "#   btpower/bt_fm_slim       -> ENOENT (missing dependency)"
+            echo "# Result on device: no Wi-Fi, no Bluetooth."
+            echo "# CONFIG_MODULE_SIG_PROTECT is not set"
           } >> "$F"
 
           echo "--- tail of $F ---"
@@ -212,6 +222,13 @@ jobs:
           grep -q '^CONFIG_KSU=y' "$CFG" || { echo "::error::CONFIG_KSU=y absent - BakaSU not built in"; exit 1; }
           echo "--- vermagic inputs ---"
           grep -E '^CONFIG_LOCALVERSION=|^CONFIG_MODVERSIONS=' "$CFG"
+          echo "--- module signing / protection ---"
+          grep -E '^CONFIG_MODULE_SIG_PROTECT|^CONFIG_MODULE_SIG_FORCE|^CONFIG_MODULE_SIG=' "$CFG" || true
+          if grep -q '^CONFIG_MODULE_SIG_PROTECT=y' "$CFG"; then
+            echo "::error::CONFIG_MODULE_SIG_PROTECT=y - vendor modules exporting protected symbols will fail with EPERM (no Wi-Fi/BT)"
+            exit 1
+          fi
+          echo "OK: MODULE_SIG_PROTECT disabled"
           echo "--- kernelsu object evidence ---"
           find out/kernel/drivers/kernelsu -name '*.o' 2>/dev/null | head -10 || true
 

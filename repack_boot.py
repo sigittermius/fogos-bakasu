@@ -152,18 +152,46 @@ def main():
     print(f"new content end     : {new_content_end:,}" +
           f"  (delta {new_content_end - info['content_end']:+,})")
 
-    tail_start = info["content_end"]
-    tail = orig[tail_start:] if args.keep_tail else b""
+    partition_size = len(orig)
+    content_end_new = len(body)
+    out = bytearray(body)
 
-    out = bytearray()
-    out += body
-    out += tail
+    if footer:
+        vb_size = footer["vbmeta_size"]
+        vb_blob = orig[footer["vbmeta_offset"]:footer["vbmeta_offset"] + vb_size]
+        if len(vb_blob) != vb_size:
+            raise SystemExit("vbmeta blob truncated in the original image")
 
-    if len(out) < len(orig):
-        out += b"\x00" * (len(orig) - len(out))
-    elif len(out) > len(orig):
-        out = out[:len(orig)]
-        print("::warning:: output truncated to the original size", file=sys.stderr)
+        # The kernel grew, so the old tail no longer fits where it was. Keep the
+        # vbmeta blob but move it directly after the new content and rewrite the
+        # footer so original_image_size / vbmeta_offset describe the real layout.
+        # Without this the footer ends up past the partition end and is dropped.
+        vbmeta_new_off = content_end_new
+        if vbmeta_new_off + vb_size > partition_size - 64:
+            raise SystemExit(
+                f"new content ends at {content_end_new:,} which leaves no room "
+                f"for a {vb_size} B vbmeta blob plus the 64 B footer"
+            )
+        out += vb_blob
+
+        new_footer = bytearray(64)
+        new_footer[0:4] = AVB_FOOTER_MAGIC
+        struct.pack_into(">II", new_footer, 4, *footer["version"])
+        struct.pack_into(">QQQ", new_footer, 12,
+                         vbmeta_new_off, vbmeta_new_off, vb_size)
+
+        out += b"\x00" * (partition_size - 64 - len(out))
+        out += new_footer
+        print(
+            f"AVB footer rebuilt  : orig_image_size={vbmeta_new_off:,} "
+            f"vbmeta@{vbmeta_new_off:,} ({vb_size} B)"
+        )
+    else:
+        if len(out) > partition_size:
+            raise SystemExit("image larger than partition and no AVB footer to rebuild")
+        out += b"\x00" * (partition_size - len(out))
+
+    assert len(out) == partition_size, f"size changed: {len(out)} != {partition_size}"
 
     written = parse_boot(out)
     assert written["kernel_size"] == len(new_kernel)
