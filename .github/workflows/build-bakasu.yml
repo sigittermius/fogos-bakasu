@@ -174,6 +174,42 @@ jobs:
           echo "--- remaining -Werror in kernel tree ---"
           grep -rl -- '-Werror' development/kernel 2>/dev/null | head -20 || echo "(none)"
 
+      - name: Make builder staging tolerate disabled MODULE_SIG_PROTECT
+        working-directory: kernel_ws
+        run: |
+          set -euo pipefail
+          # build/prebuilt.py reads include/generated/gki_module_protected_exports.h
+          # unconditionally, to decide which freshly built modules must be signed
+          # with this kernel's key. That header is only produced when
+          # CONFIG_MODULE_SIG_PROTECT=y, because kernel/module/Makefile gates the
+          # generating rule on obj-$(CONFIG_MODULE_SIG_PROTECT). With protection
+          # disabled the file never exists, so staging dies with
+          # FileNotFoundError right after a fully successful compile.
+          #
+          # Skipping it costs nothing here: only the kernel Image is shipped
+          # inside boot.img and vendor_dlkm is never touched, so the modules that
+          # actually run on the device are the stock Motorola ones, which are not
+          # staged by this builder anyway.
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path('build/prebuilt.py')
+          out, patched = [], 0
+          for line in p.read_text().splitlines():
+              if line.strip().startswith('protected=') and 'gki_module_protected_exports.h' in line:
+                  indent = line[:len(line) - len(line.lstrip())]
+                  out.append(indent + "_protected_h = b.kout/'include/generated/gki_module_protected_exports.h'")
+                  out.append(indent + "protected = set(re.findall(r'\"([^\"]+)\"', _protected_h.read_text())) if _protected_h.is_file() else set()")
+                  patched += 1
+              else:
+                  out.append(line)
+          if patched != 1:
+              raise SystemExit(f'expected exactly 1 protected= line in build/prebuilt.py, patched {patched}')
+          p.write_text('\n'.join(out) + '\n')
+          print('patched build/prebuilt.py: protected exports are now optional')
+          PY
+          grep -n -A2 'protected_h' build/prebuilt.py
+
       - name: Build FOGOS kernel
         working-directory: kernel_ws
         env:
@@ -229,6 +265,14 @@ jobs:
             exit 1
           fi
           echo "OK: MODULE_SIG_PROTECT disabled"
+          echo "--- gki protection object (must be absent) ---"
+          # kernel/module/Makefile gates gki_module.o on CONFIG_MODULE_SIG_PROTECT,
+          # so a build with protection disabled must not contain it at all.
+          if find out/kernel -name 'gki_module.o' -print -quit 2>/dev/null | grep -q .; then
+            echo "::error::gki_module.o present - symbol protection code is still compiled in"
+            exit 1
+          fi
+          echo "OK: gki_module.o absent - protection code not built"
           echo "--- kernelsu object evidence ---"
           find out/kernel/drivers/kernelsu -name '*.o' 2>/dev/null | head -10 || true
 
