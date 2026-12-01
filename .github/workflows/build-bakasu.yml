@@ -125,6 +125,11 @@ jobs:
         working-directory: kernel_ws
         env:
           LLVM_DIR: ${{ steps.llvm.outputs.llvm_dir }}
+          # host tools (resolve_btfids/libbpf) fail on newer clang with
+          # -Werror,-Wincompatible-pointer-types-discards-qualifiers
+          WERROR: "0"
+          KCFLAGS: "-Wno-error=incompatible-pointer-types-discards-qualifiers"
+          HOSTCFLAGS: "-Wno-error=incompatible-pointer-types-discards-qualifiers"
         run: |
           set -o pipefail
           ./build.sh FOGOS --jobs "$(nproc)" --llvm "$LLVM_DIR" 2>&1 | tee build.log
@@ -167,6 +172,17 @@ jobs:
             --out boot-bakasu.img
           sha256sum boot-bakasu.img
           ls -la boot-bakasu.img
+
+      - name: Upload build log (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            kernel_ws/build.log
+            kernel_ws/out/kernel/.config
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
