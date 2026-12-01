@@ -76,13 +76,31 @@ jobs:
 
       - name: Install host dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache clang-18 cpio curl \
-            device-tree-compiler flex g++-multilib gcc-multilib git gnupg \
-            gperf libelf-dev lld-18 llvm-18 lz4 libssl-dev libxml2-utils \
-            lzop patch python3 python3-pip python-is-python3 rsync unzip zip \
-            zlib1g-dev libclang-18-dev libclang-dev dwarves libc6-dev-i386
+          set -euo pipefail
+          # Ubuntu's mirrors occasionally drop a connection mid-download
+          # ("select (11: Resource temporarily unavailable)"). That used to
+          # kill the whole run before the repo even synced. Retry instead.
+          sudo apt-get update -o Acquire::Retries=5
+          installed=0
+          for attempt in 1 2 3 4 5; do
+            echo "--- apt install attempt $attempt ---"
+            if sudo apt-get install -y --no-install-recommends \
+                 -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 \
+                 bc bison build-essential ccache clang-18 cpio curl \
+                 device-tree-compiler flex g++-multilib gcc-multilib git gnupg \
+                 gperf libelf-dev lld-18 llvm-18 lz4 libssl-dev libxml2-utils \
+                 lzop patch python3 python3-pip python-is-python3 rsync unzip zip \
+                 zlib1g-dev libclang-18-dev libclang-dev dwarves libc6-dev-i386; then
+              installed=1
+              break
+            fi
+            echo "--- apt install failed, retrying ---"
+            sleep 15
+          done
+          if [ "$installed" -ne 1 ]; then
+            echo "::error::apt install failed after 5 attempts"
+            exit 1
+          fi
           # The tree targets clang 18.1.3; anything newer changes codegen and
           # warning sets on a vendor kernel that predates it.
           /usr/lib/llvm-18/bin/clang --version | head -1
