@@ -16,6 +16,17 @@ jobs:
       - name: Checkout this repo
         uses: actions/checkout@v4
 
+      - name: Fetch stock boot.img from release asset
+        run: |
+          set -euo pipefail
+          if [ ! -f boot.img ]; then
+            curl -fsSL -o boot.img \
+              https://github.com/${{ github.repository }}/releases/download/v1.0.0/boot.img
+          fi
+          ls -l boot.img
+          echo "expected SHA256: FCA57BC72D4D2211E7E976C3F4C7CCAA3B7C7042BC10D1591B8EEB5F1805E74A"
+          sha256sum boot.img
+
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
