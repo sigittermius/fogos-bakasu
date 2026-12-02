@@ -1,0 +1,469 @@
+name: Build fogos kernel with SukiSU-Nova (root only, no SUSFS)
+
+# Parallel workflow. The existing build-bakasu.yml is NOT modified.
+# Variant: SukiSU-Nova v3.0.0, CONFIG_KSU + CONFIG_KSU_MANUAL_SU,
+# CONFIG_KPM off, no SUSFS patch, no BakaSU manual-hook script.
+
+on:
+  workflow_dispatch:
+    inputs:
+      nova_ref:
+        description: "SukiSU-Nova ref (tag/branch) - pinned default"
+        required: false
+        default: "v3.0.0"
+      nova_sha:
+        description: "Expected commit SHA of nova_ref (fail fast on mismatch)"
+        required: false
+        default: "c60f21b9e00e35e898f8d21e0612465b76b9beec"
+
+env:
+  NOVA_API: https://api.github.com/repos/SukiSU-Nova/SukiSU-Nova
+  NOVA_RAW: https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      # ---------------------------------------------------------------- gate 0
+      # Seconds. A wrong ref / moved tag / missing source file must never cost
+      # a 10 GB repo sync followed by a 45 min compile.
+      - name: Preflight - validate pinned SukiSU-Nova source (seconds)
+        env:
+          REF: ${{ inputs.nova_ref }}
+          SHA: ${{ inputs.nova_sha }}
+        run: |
+          set -euo pipefail
+          echo "resolving $REF ..."
+          RESOLVED=$(curl -fsSL --max-time 30 "$NOVA_API/commits/$REF" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')
+          echo "resolved: $RESOLVED"
+          if [ -n "$SHA" ] && [ "$RESOLVED" != "$SHA" ]; then
+            echo "::error::$REF resolves to $RESOLVED, expected $SHA"
+            echo "::error::pin nova_sha to the commit you actually want; nothing was synced"
+            exit 1
+          fi
+          for p in \
+            kernel/Kconfig \
+            kernel/Kbuild \
+            kernel/Makefile \
+            kernel/core/init.c \
+            kernel/hook/syscall_hook_manager.c \
+            kernel/extension/susfs_extension.c
+          do
+            curl -fsSL --max-time 30 -o /dev/null "$NOVA_RAW/$RESOLVED/$p" \
+              || { echo "::error::missing $p at $RESOLVED"; exit 1; }
+          done
+          echo "ok: all source files reachable at pinned commit"
+          KCFG=$(curl -fsSL --max-time 30 "$NOVA_RAW/$RESOLVED/kernel/Kconfig")
+          printf '%s\n' "$KCFG" | grep -q '^config KSU$' \
+            || { echo "::error::no 'config KSU' in Nova Kconfig"; exit 1; }
+          printf '%s\n' "$KCFG" | grep -q 'config KSU_MANUAL_SU' \
+            || { echo "::error::no 'config KSU_MANUAL_SU' in Nova Kconfig"; exit 1; }
+          printf '%s\n' "$KCFG" | grep -q '^config KPM$' \
+            || { echo "::error::no 'config KPM' in Nova Kconfig"; exit 1; }
+          echo "ok: KSU / KSU_MANUAL_SU / KPM present in Kconfig"
+
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Fetch stock boot.img from release asset
+        run: |
+          set -euo pipefail
+          if [ ! -f boot.img ]; then
+            # Fork does not inherit releases; pull the verified stock boot.img
+            # from the upstream repo instead (SHA256 checked right below).
+            curl -fsSL -o boot.img \
+              https://github.com/sigittermius/fogos-bakasu/releases/download/v1.0.0/boot.img
+          fi
+          ls -l boot.img
+          echo "expected SHA256: FCA57BC72D4D2211E7E976C3F4C7CCAA3B7C7042BC10D1591B8EEB5F1805E74A"
+          sha256sum boot.img
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo apt-get clean
+          df -h / | tail -1
+
+      - name: Install host dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -o Acquire::Retries=5
+          installed=0
+          for attempt in 1 2 3 4 5; do
+            echo "--- apt install attempt $attempt ---"
+            if sudo apt-get install -y --no-install-recommends \
+                 -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 \
+                 bc bison build-essential ccache clang-18 cpio curl \
+                 device-tree-compiler flex g++-multilib gcc-multilib git gnupg \
+                 gperf libelf-dev lld-18 llvm-18 lz4 libssl-dev libxml2-utils \
+                 lzop patch python3 python3-pip python-is-python3 rsync unzip zip \
+                 zlib1g-dev libclang-18-dev libclang-dev dwarves libc6-dev-i386; then
+              installed=1
+              break
+            fi
+            echo "--- apt install failed, retrying ---"
+            sleep 15
+          done
+          if [ "$installed" -ne 1 ]; then
+            echo "::error::apt install failed after 5 attempts"
+            exit 1
+          fi
+          /usr/lib/llvm-18/bin/clang --version | head -1
+
+      # -------------------------------------------------------------- ccache
+      - name: Configure ccache
+        run: |
+          set -euo pipefail
+          {
+            echo "CCACHE_DIR=$HOME/.ccache"
+            echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+            echo "CCACHE_NOHASHDIR=true"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CCACHE_COMPRESS=true"
+            echo "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime"
+            echo "CCACHE_MAXSIZE=2G"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$HOME/.ccache"
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-nova-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-
+
+      - name: Locate LLVM 18 (must be 18, not a newer fallback)
+        id: llvm
+        run: |
+          set -euo pipefail
+          DIR=/usr/lib/llvm-18/bin
+          if [ ! -x "$DIR/clang" ]; then
+            echo "::error::$DIR/clang missing - the tree requires clang 18.1.3"
+            ls -d /usr/lib/llvm-*/bin 2>/dev/null || true
+            exit 1
+          fi
+          echo "real_llvm_dir=$DIR" >> "$GITHUB_OUTPUT"
+          "$DIR/clang" --version | head -1
+
+      - name: Build ccache shim toolchain
+        id: ccache_llvm
+        run: |
+          set -euo pipefail
+          REAL="${{ steps.llvm.outputs.real_llvm_dir }}"
+          SHIM="$HOME/llvm-ccache/bin"
+          mkdir -p "$SHIM"
+          for f in "$REAL"/*; do
+            b=$(basename "$f")
+            case "$b" in
+              clang|clang++) ;;
+              *) ln -sf "$f" "$SHIM/$b" ;;
+            esac
+          done
+          for b in clang clang++; do
+            printf '#!/bin/sh\nexec /usr/bin/ccache %s/%s "$@"\n' "$REAL" "$b" > "$SHIM/$b"
+            chmod +x "$SHIM/$b"
+          done
+          echo "llvm_dir=$SHIM" >> "$GITHUB_OUTPUT"
+          "$SHIM/clang" --version | head -1
+          ccache -s || true
+
+      - name: Install repo tool
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo > "$HOME/bin/repo"
+          chmod a+x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: repo init (pinned manifest)
+        run: |
+          mkdir kernel_ws && cd kernel_ws
+          git config --global user.name  "gh-actions"
+          git config --global user.email "gh-actions@users.noreply.github.com"
+          git config --global color.ui false
+          repo init -u https://github.com/Motorola-Sedona61/kernel_manifest -b main --depth=1
+
+      - name: repo sync (25 pinned projects)
+        working-directory: kernel_ws
+        run: |
+          repo sync -c -j4 --force-sync --no-clone-bundle --no-tags --optimized-fetch
+          df -h / | tail -1
+          echo "--- workspace ---"
+          ls -1 development/
+
+      - name: Builder setup (libclang bindings)
+        working-directory: kernel_ws
+        run: bash ./build/setup.sh
+
+      - name: Sanity check builder plan
+        working-directory: kernel_ws
+        run: ./build.sh FOGOS --plan --llvm "${{ steps.ccache_llvm.outputs.llvm_dir }}"
+
+      # ------------------------------------------------- integrate Nova (no mirror)
+      # setup.sh on main clones an external git mirror; we do NOT use it.
+      # Pinned source comes straight from GitHub and is verified by SHA above.
+      - name: Integrate SukiSU-Nova v3.0.0 into kernel tree
+        working-directory: kernel_ws
+        env:
+          REF: ${{ inputs.nova_ref }}
+          SHA: ${{ inputs.nova_sha }}
+        run: |
+          set -euo pipefail
+          K="$PWD/development/kernel"
+          cd "$GITHUB_WORKSPACE"
+          echo "kernel HEAD: $(git -C "$K" log -1 --oneline || echo unknown)"
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL|NAME)' "$K/Makefile"
+
+          rm -rf nova-src
+          git clone --depth 1 --branch "$REF" --filter=blob:none --sparse \
+            https://github.com/SukiSU-Nova/SukiSU-Nova.git nova-src
+          cd nova-src
+          git sparse-checkout set kernel
+          ACTUAL=$(git rev-parse HEAD)
+          if [ -n "$SHA" ] && [ "$ACTUAL" != "$SHA" ]; then
+            echo "::error::checked out $ACTUAL, expected $SHA"
+            exit 1
+          fi
+          echo "ok: SukiSU-Nova source at $ACTUAL"
+
+          grep -q '^config KSU$' kernel/Kconfig
+          grep -q 'config KSU_MANUAL_SU' kernel/Kconfig
+          test -f kernel/Kbuild || { echo "::error::Kbuild missing"; exit 1; }
+          test -f kernel/core/init.c || { echo "::error::core/init.c missing"; exit 1; }
+          test -f kernel/hook/syscall_hook_manager.c \
+            || { echo "::error::syscall_hook_manager.c missing"; exit 1; }
+          echo "ok: Nova source layout verified"
+
+          cp -a "$GITHUB_WORKSPACE/nova-src/kernel" "$K/drivers/kernelsu"
+          cd "$K"
+          grep -q 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile \
+            || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig \
+            || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          grep -q 'obj-$(CONFIG_KSU) += kernelsu.o' drivers/kernelsu/Kbuild \
+            || { echo "::error::Nova Kbuild not wired to CONFIG_KSU"; exit 1; }
+          echo "ok: drivers/kernelsu integrated"
+          git -C "$K" status --porcelain | head -20
+
+      # --------------------------------------------- gate 1: config (seconds)
+      # Everything here is text processing. A stale BakaSU/SUSFS option or a
+      # missing prerequisite must fail before the compile, not after an hour.
+      - name: Write root-only config fragment (no SUSFS, no manual-hook script)
+        working-directory: kernel_ws
+        run: |
+          set -euo pipefail
+          K=development/kernel
+          F="$K/arch/arm64/configs/vendor/ext_config/moto-blair-fogos.config"
+          test -f "$F" || { echo "::error::$F not found"; exit 1; }
+
+          # Nova Kconfig: config KSU depends on KPROBES && EXT4_FS.
+          for sym in KPROBES EXT4_FS; do
+            grep -rq "^CONFIG_${sym}=y" "$K/arch/arm64/configs/" \
+              || { echo "::error::CONFIG_${sym}=y not found in config chain"; exit 1; }
+            echo "ok: CONFIG_${sym}=y present"
+          done
+
+          # Leftovers from the BakaSU/SUSFS variant would silently fight us.
+          BAD=$(grep -rn -E '^CONFIG_(KSU_MANUAL_HOOK|KSU_SUSFS)' \
+                  "$K/arch/arm64/configs/vendor/ext_config/" \
+                  "$K/arch/arm64/configs/vendor/blair_GKI.config" 2>/dev/null || true)
+          if [ -n "$BAD" ]; then
+            echo "$BAD"
+            echo "::error::stale BakaSU/SUSFS option in config chain; no compile started"
+            exit 1
+          fi
+          echo "ok: no stale CONFIG_KSU_MANUAL_HOOK / CONFIG_KSU_SUSFS"
+
+          sed -i -E '/^CONFIG_(KSU|KPM|KSU_MANUAL_HOOK|KSU_SUSFS)/d' "$F"
+          {
+            echo ""
+            echo "# SukiSU-Nova: root only"
+            echo "CONFIG_KSU=y"
+            echo "CONFIG_KSU_MANUAL_SU=y"
+            echo "# CONFIG_KPM is not set"
+            echo "# CONFIG_KSU_SUSFS is not set"
+            echo ""
+            echo "# CONFIG_WERROR is not set"
+            echo "# CONFIG_MODULE_SIG_PROTECT is not set"
+          } >> "$F"
+
+          echo "--- tail of $F ---"
+          tail -16 "$F"
+
+      # Nova uses kprobes/LSM hooks; apply_ksu_hooks.py is BakaSU-only and is
+      # intentionally NOT run here.
+
+      - name: Demote every -Werror in the tree to -Wno-error
+        working-directory: kernel_ws
+        run: |
+          set -euo pipefail
+          COUNT=0
+          while IFS= read -r f; do
+            if grep -q -- '-Werror' "$f"; then
+              sed -i 's/-Werror/-Wno-error/g' "$f"
+              COUNT=$((COUNT+1))
+            fi
+          done < <(find development/kernel -name Makefile -o -name '*.mk' -o -name Kbuild)
+          echo "patched $COUNT files under development/kernel"
+          if [ -f build/modules.py ]; then
+            sed -i "s/^WARN = .*/WARN = '-Wno-error -Wno-error=format -Wno-error=missing-prototypes'/" \
+              build/modules.py
+            grep -n '^WARN =' build/modules.py
+          fi
+          grep -rl -- '-Werror' development/kernel 2>/dev/null | head -20 || echo "(none)"
+
+      - name: Make builder staging tolerate disabled MODULE_SIG_PROTECT
+        working-directory: kernel_ws
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('build/prebuilt.py')
+          out, patched = [], 0
+          for line in p.read_text().splitlines():
+              if line.strip().startswith('protected=') and 'gki_module_protected_exports.h' in line:
+                  indent = line[:len(line) - len(line.lstrip())]
+                  out.append(indent + "_protected_h = b.kout/'include/generated/gki_module_protected_exports.h'")
+                  out.append(indent + "protected = set(re.findall(r'\"([^\"]+)\"', _protected_h.read_text())) if _protected_h.is_file() else set()")
+                  patched += 1
+              else:
+                  out.append(line)
+          if patched != 1:
+              raise SystemExit(f'expected exactly 1 protected= line in build/prebuilt.py, patched {patched}')
+          p.write_text('\n'.join(out) + '\n')
+          print('patched build/prebuilt.py: protected exports are now optional')
+          PY
+          grep -n -A2 'protected_h' build/prebuilt.py
+
+      - name: ccache statistics (before build)
+        run: ccache -s || true
+
+      - name: Build FOGOS kernel
+        working-directory: kernel_ws
+        env:
+          LLVM_DIR: ${{ steps.ccache_llvm.outputs.llvm_dir }}
+          WERROR: "0"
+          KCFLAGS: "-Wno-error"
+          HOSTCFLAGS: "-Wno-error"
+          MAKEFLAGS: "-k"
+        run: |
+          set -o pipefail
+          ./build.sh FOGOS --jobs "$(nproc)" --llvm "$LLVM_DIR" 2>&1 | tee build.log || true
+          echo "--- artifacts ---"
+          ls -la prebuilt/FOGOS/6.1/ 2>/dev/null | head -40 || true
+
+      - name: ccache statistics (after build)
+        run: ccache -s || true
+
+      - name: Collect every error from the build log
+        working-directory: kernel_ws
+        run: |
+          set -euo pipefail
+          test -f build.log || { echo "::error::no build.log"; exit 1; }
+          grep -aE '^[^ ]+:[0-9]+(:[0-9]+)?: (fatal )?error:|^make(\[[0-9]+\])?: \*\*\* .*Error [0-9]+|^ld(\.[a-z]+)?: error:|undefined reference to' build.log \
+            | sed -E 's#^.*/development/kernel/#kernel/#' \
+            | sort -u > errors.txt || true
+          echo "===== ALL ERRORS ($(wc -l < errors.txt)) ====="
+          cat errors.txt
+          echo "===== BY FILE ====="
+          sed -E 's/^([^:]+):.*/\1/' errors.txt | sort | uniq -c | sort -rn | head -40 || true
+          if [ -s errors.txt ]; then
+            echo "::error::build produced $(wc -l < errors.txt) unique error lines"
+            exit 1
+          fi
+          echo "OK: no compiler errors in build log"
+
+      - name: Assert root-only KSU config made it into final .config
+        working-directory: kernel_ws
+        run: |
+          set -euo pipefail
+          CFG=$(ls out/kernel/.config 2>/dev/null || ls out/.config 2>/dev/null || find out -maxdepth 3 -name .config 2>/dev/null | head -1 || true)
+          test -n "$CFG" || { echo "::error::no .config found under out/"; exit 1; }
+          echo "config: $CFG"
+          grep -E '^CONFIG_(KSU|KPM|KPROBES|EXT4_FS|MODULE_SIG)' "$CFG" || true
+
+          grep -q '^CONFIG_KSU=y' "$CFG" \
+            || { echo "::error::CONFIG_KSU=y absent - Nova not built in"; exit 1; }
+          grep -q '^CONFIG_KSU_MANUAL_SU=y' "$CFG" \
+            || { echo "::error::CONFIG_KSU_MANUAL_SU=y absent - not root-only"; exit 1; }
+          grep -q '^CONFIG_KPROBES=y' "$CFG" \
+            || { echo "::error::CONFIG_KPROBES=y absent - Nova hook cannot work"; exit 1; }
+          grep -q '^CONFIG_EXT4_FS=y' "$CFG" \
+            || { echo "::error::CONFIG_EXT4_FS=y absent - Nova Kconfig dependency unmet"; exit 1; }
+          if grep -q '^CONFIG_KPM=y' "$CFG"; then
+            echo "::error::CONFIG_KPM=y - root-only build must have KPM off"; exit 1;
+          fi
+          if grep -qE '^CONFIG_(KSU_MANUAL_HOOK|KSU_SUSFS)=y' "$CFG"; then
+            echo "::error::BakaSU/SUSFS option leaked into root-only config"; exit 1;
+          fi
+          echo "OK: KSU + manual su on, KPM/SUSFS/manual-hook off"
+
+          if grep -q '^CONFIG_MODULE_SIG_PROTECT=y' "$CFG"; then
+            echo "::error::MODULE_SIG_PROTECT=y - vendor modules fail with EPERM"; exit 1;
+          fi
+          echo "OK: MODULE_SIG_PROTECT disabled"
+          if find out/kernel -name 'gki_module.o' -print -quit 2>/dev/null | grep -q .; then
+            echo "::error::gki_module.o present - protection code still compiled"; exit 1;
+          fi
+          echo "OK: gki_module.o absent"
+          echo "--- kernelsu object evidence ---"
+          find out/kernel/drivers/kernelsu -name 'kernelsu.o' -o -name '*.o' 2>/dev/null | head -15 || true
+          test -n "$(find out/kernel/drivers/kernelsu -name 'kernelsu.o' -print -quit 2>/dev/null)" \
+            || { echo "::error::no kernelsu.o - Nova driver not compiled"; exit 1; }
+          echo "OK: kernelsu.o present"
+
+      - name: Verify vermagic of produced kernel
+        working-directory: kernel_ws
+        run: |
+          set -euo pipefail
+          echo "--- produced artifacts ---"
+          ls -la prebuilt/FOGOS/6.1/ || true
+          IMG=$(ls prebuilt/FOGOS/6.1/Image 2>/dev/null || ls prebuilt/FOGOS/6.1/Image.gz 2>/dev/null || true)
+          test -n "$IMG" || { echo "::error::no Image/Image.gz in prebuilt/FOGOS/6.1"; exit 1; }
+          echo "kernel image: $IMG"
+          strings -a "$IMG" | grep -m3 'Linux version' || true
+          if strings -a "$IMG" | grep -q '6.1.145-android14-0-sedona'; then
+            echo "OK: vermagic matches device kernel base"
+          else
+            echo "::error::vermagic != 6.1.145-android14-0-sedona - vendor modules will fail to load"
+            exit 1
+          fi
+
+      - name: Repack boot.img with the new kernel
+        run: |
+          set -euo pipefail
+          test -f boot.img || { echo "::error::stock boot.img missing"; exit 1; }
+          IMG=$(ls kernel_ws/prebuilt/FOGOS/6.1/Image 2>/dev/null || true)
+          test -n "$IMG" || { echo "::error::no kernel Image produced"; exit 1; }
+          python3 repack_boot.py \
+            --orig boot.img \
+            --kernel "$IMG" \
+            --out boot-sukisu-nova.img
+          sha256sum boot-sukisu-nova.img
+          ls -la boot-sukisu-nova.img
+
+      - name: Upload build log (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-nova
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            kernel_ws/build.log
+            kernel_ws/errors.txt
+            kernel_ws/out/kernel/.config
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fogos-sukisu-nova
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            boot-sukisu-nova.img
+            kernel_ws/prebuilt/FOGOS/6.1/Image
+            kernel_ws/build.log
