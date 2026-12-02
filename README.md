@@ -143,6 +143,48 @@ Rollback (simpan dulu):
 fastboot flash boot_a boot-folkpatch.img
 ```
 
+## Padding kernel (anti `Preflash validation failed`)
+
+MBM-3.0 menolak image yang `kernel_size` di header boot-nya **lebih kecil**
+dari kernel OEM. Yang dibandingkan ukuran kernel di header, bukan ukuran file
+image, bukan AVB, bukan slot:
+
+```
+Sending 'boot_a' (98304 KB)  OKAY
+Writing 'boot_a'             (bootloader) Preflash validation failed
+FAILED (remote: '')
+```
+
+Ambangnya di fogos: kernel OEM `boot.img` = **34.777.600 byte**.
+
+| `kernel_size` di image | Hasil di XT2363-9 |
+|---|---|
+| 34.580.992 (build kita, tanpa padding) | ❌ `Preflash validation failed` |
+| 34.777.600 (= kernel OEM) | ✅ flash OK, boot normal |
+| 35.210.080 (= kernel `boot-folkpatch.img`) | ✅ flash OK, boot normal |
+
+Workflow sekarang mem-pad otomatis di step **"Pad kernel Image to the OEM
+kernel size"**, sebelum repack: kalau `prebuilt/FOGOS/6.1/Image` lebih kecil
+dari `kernel_size` stock `boot.img`, Image diisi byte nol sampai ukurannya
+sama, lalu step itu gagal keras kalau hasilnya masih di bawah ambang.
+Artifact `fogos-bakasu` yang dihasilkan jadi langsung bisa di-flash lewat
+`fastboot flash boot`.
+
+Kalau repack dilakukan manual di luar workflow, pad dulu sebelum
+`repack_boot.py`:
+
+```bash
+OEM_KSZ=$(python3 -c 'import struct;print(struct.unpack("<I",open("boot.img","rb").read(16)[8:12])[0])')
+BUILT_KSZ=$(stat -c%s Image)
+[ "$BUILT_KSZ" -lt "$OEM_KSZ" ] && python3 -c 'import sys;p,n=sys.argv[1],int(sys.argv[2]);d=open(p,"rb").read();open(p,"wb").write(d+b"\0"*(n-len(d)))' Image "$OEM_KSZ"
+python3 repack_boot.py --orig boot.img --kernel Image --out boot-bakasu.img
+```
+
+Padding nol di belakang kernel tidak memengaruhi boot: header, ramdisk, vbmeta,
+dan footer AVB tetap byte-per-byte milik stock, hanya payload kernel yang
+diganti. Uji tanpa menulis apa pun: `fastboot boot boot-bakasu.img`, lalu
+`adb shell uname -v`.
+
 ## Jebakan
 
 1. **Vermagic wajib identik.** Kalau berbeda, 309 modul `vendor_dlkm` + 69 modul

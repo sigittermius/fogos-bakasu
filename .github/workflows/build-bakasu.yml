@@ -608,6 +608,40 @@ jobs:
             exit 1
           fi
 
+      - name: Pad kernel Image to the OEM kernel size (MBM-3.0 preflash check)
+        run: |
+          set -euo pipefail
+          test -f boot.img || { echo "::error::stock boot.img missing"; exit 1; }
+          IMG=$(ls kernel_ws/prebuilt/FOGOS/6.1/Image 2>/dev/null || true)
+          test -n "$IMG" || { echo "::error::no kernel Image produced"; exit 1; }
+
+          # MBM-3.0 compares the kernel_size recorded in the boot header with the
+          # OEM kernel and rejects anything smaller at the write stage:
+          #
+          #   Writing 'boot_a'  (bootloader) Preflash validation failed
+          #   FAILED (remote: '')
+          #
+          # On fogos (XT2363-9) 34,580,992 B was rejected while 34,777,600 B
+          # (the OEM size) and 35,210,080 B both flashed fine, so pad the built
+          # Image with zeroes up to the OEM kernel_size before repacking. The
+          # padding sits after the kernel Image, does not touch the ramdisk and
+          # does not affect boot.
+          OEM_KSZ=$(python3 -c 'import struct;print(struct.unpack("<I",open("boot.img","rb").read(16)[8:12])[0])')
+          BUILT_KSZ=$(stat -c%s "$IMG")
+          echo "kernel size: built=$BUILT_KSZ oem=$OEM_KSZ"
+          if [ "$BUILT_KSZ" -lt "$OEM_KSZ" ]; then
+            python3 -c 'import sys;p,n=sys.argv[1],int(sys.argv[2]);d=open(p,"rb").read();open(p,"wb").write(d+b"\0"*(n-len(d)))' "$IMG" "$OEM_KSZ"
+            echo "padded kernel to $(stat -c%s "$IMG") bytes"
+          else
+            echo "kernel already >= OEM size, no padding needed"
+          fi
+
+          # Fail here, in seconds, rather than after the repack.
+          PADDED_KSZ=$(stat -c%s "$IMG")
+          test "$PADDED_KSZ" -ge "$OEM_KSZ" \
+            || { echo "::error::kernel still $PADDED_KSZ B, below OEM $OEM_KSZ B - image would be rejected"; exit 1; }
+          echo "OK: kernel is $PADDED_KSZ B, OEM is $OEM_KSZ B - fastboot-flashable"
+
       - name: Repack boot.img with the new kernel
         run: |
           set -euo pipefail
