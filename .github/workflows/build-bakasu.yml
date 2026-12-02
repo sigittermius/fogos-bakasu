@@ -655,6 +655,34 @@ jobs:
           sha256sum boot-bakasu.img
           ls -la boot-bakasu.img
 
+      - name: Verify boot-bakasu.img header (kernel_size must be the OEM size)
+        run: |
+          set -euo pipefail
+          test -f boot-bakasu.img || { echo "::error::boot-bakasu.img missing"; exit 1; }
+          test -f boot.img || { echo "::error::stock boot.img missing"; exit 1; }
+
+          # Guard the artifact, not just the build: an image whose header
+          # kernel_size is below the OEM size is rejected by MBM-3.0 at the
+          # write stage ("Preflash validation failed"), so it must never be
+          # published. The repack step is not trusted to get this right.
+          OEM_KSZ=34777600          # kernel_size of the stock fogos boot.img
+          KSZ=$(python3 -c 'import struct;print(struct.unpack("<I",open("boot-bakasu.img","rb").read(16)[8:12])[0])')
+          STOCK_KSZ=$(python3 -c 'import struct;print(struct.unpack("<I",open("boot.img","rb").read(16)[8:12])[0])')
+          RAMDISK_SZ=$(python3 -c 'import struct;print(struct.unpack("<I",open("boot-bakasu.img","rb").read(16)[12:16])[0])')
+          IMG_SZ=$(stat -c%s boot-bakasu.img)
+          echo "boot-bakasu.img      : $IMG_SZ bytes"
+          echo "kernel_size          : $KSZ"
+          echo "kernel_size expected : $OEM_KSZ (OEM) / $STOCK_KSZ (read from boot.img)"
+          echo "ramdisk_size         : $RAMDISK_SZ"
+
+          test "$KSZ" = "$OEM_KSZ" \
+            || { echo "::error::kernel_size is $KSZ, expected $OEM_KSZ - MBM-3.0 would reject this image with 'Preflash validation failed'"; exit 1; }
+          test "$KSZ" = "$STOCK_KSZ" \
+            || { echo "::error::kernel_size $KSZ does not match the stock boot.img ($STOCK_KSZ)"; exit 1; }
+          test "$RAMDISK_SZ" -gt 0 \
+            || { echo "::error::ramdisk_size is 0 - repack produced an empty ramdisk"; exit 1; }
+          echo "OK: kernel_size equals the OEM size, image is fastboot-flashable - artifact may be uploaded"
+
       - name: Upload build log (always)
         if: always()
         uses: actions/upload-artifact@v4
